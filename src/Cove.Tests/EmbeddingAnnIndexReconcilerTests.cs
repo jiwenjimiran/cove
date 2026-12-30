@@ -300,6 +300,7 @@ public sealed class EmbeddingAnnIndexReconcilerTests
                 RankOnly = true, AllowedHostIds = ids, SourceKey = "test"
             }, ct);
         var results = await Rank();
+        Assert.Equal(2, results.Count);
         Assert.Equal(9, results[0].Embedding.SectionIndex);
         Assert.Empty(results[0].Embedding.Vector.ToArray());
         Assert.Equal(0f, results[0].Distance);

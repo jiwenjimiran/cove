@@ -163,6 +163,9 @@ public sealed class EmbeddingService(
             args.Add(allowed);
         }
         var extra = predicates.Count == 0 ? "" : "AND " + string.Join(" AND ", predicates);
+        // Iterative scans can discover closer sections *after* the first ef_search window.
+        // Rerank a bounded surplus before truncating, without sending those extra rows to the caller.
+        var candidateLimit = (long)k + Math.Min(1250L, k + (long)k / 4);
         var sql = $$"""
             WITH candidates AS MATERIALIZED (
                 SELECT "HostType", "HostId", "SectionIndex", "Vector"
@@ -170,10 +173,11 @@ public sealed class EmbeddingService(
                 WHERE "Modality" = 1 AND "KindFamily" = 'semantic.v1'
                   AND "HostType" = 1 AND "Dim" = {{dim}} {{extra}}
                 ORDER BY "Vector"::halfvec({{dim}}) <=> {0}::halfvec({{dim}})
-                LIMIT {{k}}
+                LIMIT {{candidateLimit}}
             )
             SELECT "HostType", "HostId", "SectionIndex", "Vector" <=> {0} AS "Distance"
             FROM candidates ORDER BY "Distance", "HostId", "SectionIndex"
+            LIMIT {{k}}
             """;
         return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
         {
@@ -184,7 +188,7 @@ public sealed class EmbeddingService(
             // Relaxed scans can continue beyond ef_search and through filters. The outer query
             // orders the survivors by the original vectors, including deterministic tie breaks.
             await db.Database.ExecuteSqlRawAsync(
-                "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.scan_mem_multiplier = 4", ct);
+                "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.scan_mem_multiplier = 4; SET LOCAL hnsw.max_scan_tuples = 60000", ct);
             var rows = await db.Database.SqlQueryRaw<RankRow>(sql, args.ToArray()).ToListAsync(ct);
             await transaction.CommitAsync(ct);
             return ToRanks(rows);
