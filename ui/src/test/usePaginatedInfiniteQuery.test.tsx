@@ -24,6 +24,25 @@ function pagedItems(total: number, counted: boolean) {
 }
 
 describe("usePaginatedInfiniteQuery", () => {
+  it("cancels abandoned searches when the caller opts in", async () => {
+    let signal: AbortSignal | undefined;
+    const { unmount } = renderHook(
+      () =>
+        usePaginatedInfiniteQuery<Item>({
+          queryKey: ["visual"],
+          cancelWhenInactive: true,
+          queryFn: (_page, _size, requestSignal) => {
+            signal = requestSignal;
+            return new Promise(() => {});
+          },
+        }),
+      { wrapper },
+    );
+    await waitFor(() => expect(signal?.aborted).toBe(false));
+    unmount();
+    expect(signal?.aborted).toBe(true);
+  });
+
   it("stops at the counted total", async () => {
     const { result } = renderHook(
       () => usePaginatedInfiniteQuery<Item>({ queryKey: ["counted"], queryFn: pagedItems(4, true), chunkSize: 4 }),

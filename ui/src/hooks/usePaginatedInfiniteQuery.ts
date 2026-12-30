@@ -4,7 +4,8 @@ import { UNCOUNTED_TOTAL, type PaginatedResponse } from "../api/types";
 
 interface UsePaginatedInfiniteQueryOptions<TItem extends { id: string | number }> {
   queryKey: QueryKey;
-  queryFn: (page: number, perPage: number) => Promise<PaginatedResponse<TItem>>;
+  queryFn: (page: number, perPage: number, signal?: AbortSignal) => Promise<PaginatedResponse<TItem>>;
+  cancelWhenInactive?: boolean;
   enabled?: boolean;
   chunkSize?: number;
   /**
@@ -34,6 +35,7 @@ function uniqueItemsById<TItem extends { id: string | number }>(items: TItem[]) 
 export function usePaginatedInfiniteQuery<TItem extends { id: string | number }>({
   queryKey,
   queryFn,
+  cancelWhenInactive = false,
   enabled = true,
   chunkSize = 24,
   knownTotalCount,
@@ -42,7 +44,10 @@ export function usePaginatedInfiniteQuery<TItem extends { id: string | number }>
     queryKey,
     enabled,
     initialPageParam: 1,
-    queryFn: ({ pageParam }) => queryFn(pageParam, chunkSize),
+    queryFn: (context) =>
+      cancelWhenInactive
+        ? queryFn(context.pageParam, chunkSize, context.signal)
+        : queryFn(context.pageParam, chunkSize),
     placeholderData: keepPreviousData,
     getNextPageParam: (lastPage) => {
       const loadedThrough = lastPage.page * lastPage.perPage;

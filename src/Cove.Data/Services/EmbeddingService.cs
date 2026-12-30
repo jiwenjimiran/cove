@@ -55,19 +55,49 @@ public sealed class EmbeddingService(
             return [];
 
         options ??= new EmbeddingSearchOptions();
+        if (options.AllowedHostIds is { Length: 0 })
+            return [];
         var dimensions = query.ToArray().Length;
 
         var embeddings = ApplyFilters(db.Embeddings.AsNoTracking(), options)
             .Where(embedding => embedding.Dim == dimensions);
 
-        if (db.Database.ProviderName?.Contains("Npgsql", StringComparison.Ordinal) == true
-            && db.CanUseUnfilteredEmbeddingAnn(options.HostType))
+        var postgres = db.Database.IsNpgsql();
+        var unrestricted = db.CanUseUnfilteredEmbeddingAnn(options.HostType);
+        if (postgres && options.RankOnly)
+        {
+            if (unrestricted && options.HostType == EmbeddingHostType.Video
+                && options.KindFamily == EmbeddingKinds.VisualSemanticFamily
+                && options.Modality == EmbeddingModality.Visual && options.SectionIndex == null
+                && options.HostId == null && options.ExcludeHostId == null
+                && dimensions is > 0 and <= EmbeddingAnnIndexReconciler.MaxIndexedDimensions
+                && (options.AllowedHostIds == null || options.AllowedHostIds.Length > 128))
+            {
+                var ranks = await TryVideoRanksAsync(query, k, dimensions, options, cancellationToken);
+                if (ranks != null)
+                    return ranks;
+            }
+
+            // Keep all EF authorization predicates for restricted readers. Small host sets can
+            // use the host B-tree directly. Never load the entire vector collection into .NET.
+            var exact = await embeddings
+                .Select(e => new RankRow
+                {
+                    HostType = e.HostType, HostId = e.HostId, SectionIndex = e.SectionIndex,
+                    Distance = e.Vector.CosineDistance(query)
+                })
+                .OrderBy(e => e.Distance).ThenBy(e => e.HostId).ThenBy(e => e.SectionIndex)
+                .Take(k).ToListAsync(cancellationToken);
+            return ToRanks(exact);
+        }
+
+        if (postgres && unrestricted)
         {
             try
             {
                 return await NpgsqlKnnAsync(query, k, options, dimensions, cancellationToken);
             }
-            catch
+            catch (Exception) when (!cancellationToken.IsCancellationRequested)
             {
                 // Safety net: any issue with the cast/index path → the proven pgvector EF path (correct,
                 // just without the ANN index).
@@ -91,6 +121,76 @@ public sealed class EmbeddingService(
             .ToList();
     }
 
+    private sealed class RankRow
+    {
+        public EmbeddingHostType HostType { get; set; }
+        public int HostId { get; set; }
+        public int SectionIndex { get; set; }
+        public double Distance { get; set; }
+    }
+
+    private static List<EmbeddingSearchResult> ToRanks(IEnumerable<RankRow> rows)
+        => rows.Select(row => new EmbeddingSearchResult(new Embedding
+        {
+            HostType = row.HostType, HostId = row.HostId, SectionIndex = row.SectionIndex
+        }, SanitizeDistance((float)row.Distance))).ToList();
+
+    private async Task<IReadOnlyList<EmbeddingSearchResult>?> TryVideoRanksAsync(
+        Vector query, int k, int dim, EmbeddingSearchOptions options, CancellationToken ct)
+    {
+        var indexName = "public." + EmbeddingAnnIndexReconciler.VideoIndexName(dim);
+        var ready = await db.Database.SqlQuery<bool>(
+            $"SELECT EXISTS(SELECT 1 FROM pg_index WHERE indexrelid = to_regclass({indexName}) AND indisvalid AND indisready) AS \"Value\"")
+            .SingleAsync(ct);
+        if (!ready)
+            return null;
+
+        // The predicate constants must match the partial index. All caller-supplied filters
+        // are parameters. Only a bounded shortlist needs to read the full-precision vectors.
+        var args = new List<object> { query };
+        var predicates = new List<string>();
+        void Filter(string column, object value)
+        {
+            predicates.Add($"\"{column}\" = {{{args.Count}}}");
+            args.Add(value);
+        }
+        if (!string.IsNullOrWhiteSpace(options.Kind)) Filter("Kind", options.Kind);
+        if (!string.IsNullOrWhiteSpace(options.SourceKey)) Filter("SourceKey", options.SourceKey);
+        if (options.IsSemantic.HasValue) Filter("IsSemantic", options.IsSemantic.Value);
+        if (options.AllowedHostIds is { } allowed)
+        {
+            predicates.Add($"\"HostId\" = ANY({{{args.Count}}})");
+            args.Add(allowed);
+        }
+        var extra = predicates.Count == 0 ? "" : "AND " + string.Join(" AND ", predicates);
+        var sql = $$"""
+            WITH candidates AS MATERIALIZED (
+                SELECT "HostType", "HostId", "SectionIndex", "Vector"
+                FROM public.embeddings
+                WHERE "Modality" = 1 AND "KindFamily" = 'semantic.v1'
+                  AND "HostType" = 1 AND "Dim" = {{dim}} {{extra}}
+                ORDER BY "Vector"::halfvec({{dim}}) <=> {0}::halfvec({{dim}})
+                LIMIT {{k}}
+            )
+            SELECT "HostType", "HostId", "SectionIndex", "Vector" <=> {0} AS "Distance"
+            FROM candidates ORDER BY "Distance", "HostId", "SectionIndex"
+            """;
+        return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
+        {
+            await using var transaction = await db.Database.BeginTransactionAsync(ct);
+            var depth = Math.Clamp(k, 100, 1000).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            await db.Database.ExecuteSqlInterpolatedAsync(
+                $"SELECT set_config('hnsw.ef_search', {depth}, true)", ct);
+            // Relaxed scans can continue beyond ef_search and through filters. The outer query
+            // orders the survivors by the original vectors, including deterministic tie breaks.
+            await db.Database.ExecuteSqlRawAsync(
+                "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.scan_mem_multiplier = 4", ct);
+            var rows = await db.Database.SqlQueryRaw<RankRow>(sql, args.ToArray()).ToListAsync(ct);
+            await transaction.CommitAsync(ct);
+            return ToRanks(rows);
+        });
+    }
+
     // KNN via raw SQL with an explicit vector(N) cast on both column and parameter, so the planner can
     // use a matching partial HNSW index (the Vector column is untyped, so EF's "Vector" <=> q can't).
     // ef_search is set per query (transaction-scoped) to cover the requested k plus the host-type/section
@@ -108,6 +208,11 @@ public sealed class EmbeddingService(
 
         if (options.HostType.HasValue) Add("HostType", (int)options.HostType.Value);
         if (options.HostId.HasValue) Add("HostId", options.HostId.Value);
+        if (options.AllowedHostIds is { } allowed)
+        {
+            conditions.Add($"\"HostId\" = ANY({{{args.Count}}})");
+            args.Add(allowed);
+        }
         if (options.ExcludeHostId is int excluded)
         {
             conditions.Add($"\"HostId\" <> {{{args.Count}}}");
@@ -172,6 +277,8 @@ public sealed class EmbeddingService(
 
         if (options.HostId.HasValue)
             query = query.Where(embedding => embedding.HostId == options.HostId.Value);
+        if (options.AllowedHostIds is { } ids)
+            query = query.Where(embedding => ids.Contains(embedding.HostId));
         if (options.ExcludeHostId.HasValue)
             query = query.Where(embedding => embedding.HostId != options.ExcludeHostId.Value);
 

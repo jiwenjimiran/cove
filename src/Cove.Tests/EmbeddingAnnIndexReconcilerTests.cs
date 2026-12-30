@@ -1,5 +1,7 @@
+using Cove.Core.Auth;
 using Cove.Core.Entities;
 using Cove.Core.Interfaces;
+using Cove.Data;
 using Cove.Data.Services;
 using Cove.Tests.Postgres;
 using Microsoft.EntityFrameworkCore;
@@ -126,7 +128,7 @@ public sealed class EmbeddingAnnIndexReconcilerTests
     }
 
     [Fact]
-    public async Task ReconcileAsync_DropsALegacyIndexWithNothingLeftToIndex()
+    public async Task ReconcileAsync_ReplacesLegacyAssetIndexWhenOnlyVideoSectionsRemain()
     {
         var ct = TestContext.Current.CancellationToken;
         await using var database = await CovePostgresDatabase.CreateAsync(ct);
@@ -137,7 +139,7 @@ public sealed class EmbeddingAnnIndexReconcilerTests
         var result = await CreateReconciler(database).ReconcileAsync(ct);
 
         Assert.Equal([LegacySemantic], result.ReplacedLegacy);
-        Assert.Empty(await ReadHnswIndexNamesAsync(database, ct));
+        Assert.Equal([EmbeddingAnnIndexReconciler.VideoIndexName(3)], await ReadHnswIndexNamesAsync(database, ct));
         // A model with another dimension can now store its asset rows.
         await AddAsync(database, ct, Asset(EmbeddingModality.Visual, "visual.semantic.small.v1", EmbeddingKinds.VisualSemanticFamily, 1, 1f, 0f));
     }
@@ -241,6 +243,76 @@ public sealed class EmbeddingAnnIndexReconcilerTests
         Assert.True(whileHeld.Skipped);
         Assert.Empty(namesWhileHeld);
         Assert.Equal([SemanticD3], afterRelease.Created);
+    }
+
+    [Fact]
+    public async Task RankOnly_RespectsTheReadersEmbeddingPermissions()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var database = await CovePostgresDatabase.CreateAsync(ct);
+        await AddAsync(database, ct, Section(Asset(EmbeddingModality.Visual, EmbeddingKinds.VisualSemanticKind,
+            EmbeddingKinds.VisualSemanticFamily, 1, 1f, 0f, 0f), 1));
+        await CreateReconciler(database).ReconcileAsync(ct);
+        await using var db = new CoveContext(database.CreateOptions(), new ReaderWithoutEmbeddings());
+        var results = await new EmbeddingService(db, []).KnnAsync(new Vector(new[] { 1f, 0f, 0f }), 5,
+            new EmbeddingSearchOptions
+            {
+                RankOnly = true, HostType = EmbeddingHostType.Video, Modality = EmbeddingModality.Visual,
+                KindFamily = EmbeddingKinds.VisualSemanticFamily
+            }, ct);
+        Assert.Empty(results);
+    }
+
+    private sealed class ReaderWithoutEmbeddings : ICurrentPrincipalAccessor
+    {
+        public CovePrincipal? Current { get; private set; } = new()
+        {
+            UserId = 1, Username = "viewer", Kind = PrincipalKind.User,
+            Roles = new HashSet<string>(), Permissions = new HashSet<string> { Permissions.VideosRead }
+        };
+
+        public void Set(CovePrincipal? principal) => Current = principal;
+    }
+
+    [Fact]
+    public async Task VideoRanks_UseSectionIndexAndTrackReanalysisWithoutRebuilding()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var database = await CovePostgresDatabase.CreateAsync(ct);
+        static Embedding Video(int id, float x, float y) => Asset(EmbeddingModality.Visual,
+            EmbeddingKinds.VisualSemanticKind, EmbeddingKinds.VisualSemanticFamily, id, x, y, 0f);
+        var section = Section(Video(1, 1f, 0f), 9);
+        await AddAsync(database, ct, Video(1, 0f, 1f), Video(2, .9f, .1f), section);
+        var reconciler = CreateReconciler(database);
+        var name = EmbeddingAnnIndexReconciler.VideoIndexName(3);
+        var initial = await reconciler.ReconcileAsync(ct);
+        Assert.Contains(name, initial.Created);
+        Assert.Contains(SemanticD3, initial.Created);
+        await using var search = database.CreateContext();
+        await search.Database.OpenConnectionAsync(ct);
+        await search.Database.ExecuteSqlRawAsync("SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_sort = off", ct);
+        var service = new EmbeddingService(search, []);
+        Task<IReadOnlyList<EmbeddingSearchResult>> Rank(int[]? ids = null) =>
+            service.KnnAsync(new Vector(new[] { 1f, 0f, 0f }), 2, new EmbeddingSearchOptions
+            {
+                HostType = EmbeddingHostType.Video, Modality = EmbeddingModality.Visual,
+                KindFamily = EmbeddingKinds.VisualSemanticFamily, Kind = EmbeddingKinds.VisualSemanticKind,
+                RankOnly = true, AllowedHostIds = ids, SourceKey = "test"
+            }, ct);
+        var results = await Rank();
+        Assert.Equal(9, results[0].Embedding.SectionIndex);
+        Assert.Empty(results[0].Embedding.Vector.ToArray());
+        Assert.Equal(0f, results[0].Distance);
+        await search.Database.ExecuteSqlRawAsync("SELECT pg_stat_force_next_flush()", ct);
+        Assert.True(await ReadIndexScansAsync(database, name, ct) > 0);
+        Assert.Empty(await Rank([]));
+        Assert.Equal(2, Assert.Single(await Rank([2])).Embedding.HostId);
+        Assert.Equal(2, Assert.Single(await Rank(Enumerable.Range(2, 130).ToArray())).Embedding.HostId);
+        search.Embeddings.Remove(section);
+        search.Embeddings.Add(Section(Video(3, 1f, 0f), 12));
+        await search.SaveChangesAsync(ct);
+        Assert.Equal(3, (await Rank())[0].Embedding.HostId);
+        Assert.Empty((await reconciler.ReconcileAsync(ct)).Created);
     }
 
     [Fact]

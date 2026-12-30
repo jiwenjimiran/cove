@@ -18,6 +18,13 @@ public sealed class EmbeddingSearchOptions
     /// <summary>Restrict the search to a single section index (e.g. 0 = asset-level only). Greatly reduces
     /// the rows scanned when only whole-item similarity is wanted and section-level rows exist.</summary>
     public int? SectionIndex { get; init; }
+
+    /// <summary>Restrict candidates before applying the neighbor limit. Empty means no matches.</summary>
+    public int[]? AllowedHostIds { get; init; }
+
+    /// <summary>Only the host type, host ID, section index and distance are required.
+    /// Providers may omit the embedding vector and other metadata for these calls.</summary>
+    public bool RankOnly { get; init; }
 }
 
 public sealed record EmbeddingSearchResult(Embedding Embedding, float Distance);
