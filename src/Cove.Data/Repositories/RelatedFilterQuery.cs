@@ -22,6 +22,34 @@ public static class RelatedFilterQuery
     {
         if (criterion == null) return query;
         var visiblePerformerIds = await VisiblePerformerIdsAsync(db, ct);
+        if (!HasMultiIdCondition(criterion.PerformerIdsCriterion)
+            && criterion.AgeAtHostDateCriterion == null
+            && !HasMultiIdCondition(criterion.PerformerOccurrenceTagsCriterion))
+        {
+            // These conditions depend only on the performer, not on an occurrence. Compose
+            // video-ID sets directly instead of correlating a second copy of the edge table
+            // beneath every edge. The caller authorizes videos and both performer queries
+            // authorize performers, so the raw edge projection cannot expand either scope.
+            var performerIds = await MatchingPerformerIdsAsync(db, criterion, ct);
+            var links = db.Database.IsRelational()
+                ? db.Set<UnfilteredVideoPerformerLink>()
+                : db.Set<VideoPerformer>().Select(link => new UnfilteredVideoPerformerLink
+                {
+                    VideoId = link.VideoId,
+                    PerformerId = link.PerformerId,
+                });
+            var visibleLinks = links.Where(link => visiblePerformerIds.Contains(link.PerformerId));
+            var visibleVideoIds = visibleLinks.Select(link => link.VideoId);
+            var matchingVideoIds = visibleLinks.Where(link => performerIds.Contains(link.PerformerId)).Select(link => link.VideoId);
+            var nonMatchingVideoIds = visibleLinks.Where(link => !performerIds.Contains(link.PerformerId)).Select(link => link.VideoId);
+            return Mode(criterion) switch
+            {
+                RelatedFilterMode.Every => query.Where(video => visibleVideoIds.Contains(video.Id) && !nonMatchingVideoIds.Contains(video.Id)),
+                RelatedFilterMode.None when !UsesLegacyNone(criterion) => query.Where(video => visibleVideoIds.Contains(video.Id) && !matchingVideoIds.Contains(video.Id)),
+                RelatedFilterMode.None => query.Where(video => !matchingVideoIds.Contains(video.Id)),
+                _ => query.Where(video => matchingVideoIds.Contains(video.Id)),
+            };
+        }
         var matchingLinks = await BuildMatchingVideoPerformerLinksAsync(db, criterion, visiblePerformerIds, ct);
         return ApplyVideoPerformerLinkMatch(query, visiblePerformerIds, matchingLinks, Mode(criterion), UsesLegacyNone(criterion));
     }
