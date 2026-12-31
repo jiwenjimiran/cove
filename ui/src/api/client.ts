@@ -1673,7 +1673,8 @@ export function createVisualSimilarityClient(apiBasePath: string) {
     searchVideos: (req: VideoFilteredQueryRequest, signal?: AbortSignal) =>
       request<PaginatedResponse<Video>>(`${normalizedBasePath}/videos/search`, {
         method: "POST",
-        timeoutMs: LONG_API_REQUEST_TIMEOUT_MS,
+        // Large exact scans can outlive a fixed deadline. Changing the query still aborts the request.
+        timeoutMs: null,
         signal,
         body: JSON.stringify(normalizeCriterionPayload(req)),
       }),

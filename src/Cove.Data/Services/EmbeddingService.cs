@@ -85,7 +85,13 @@ public sealed class EmbeddingService(
             var timeout = db.Database.GetCommandTimeout();
             try
             {
-                if (timeout != 0 && (timeout ?? 30) < 100) db.Database.SetCommandTimeout(100);
+                // A full fallback scan can take longer than the normal command deadline.
+                // Superseded searches and client disconnects still cancel through the token.
+                if (options.HostType == EmbeddingHostType.Video &&
+                    options.KindFamily == EmbeddingKinds.VisualSemanticFamily)
+                    db.Database.SetCommandTimeout(0);
+                else if (timeout != 0 && (timeout ?? 30) < 100)
+                    db.Database.SetCommandTimeout(100);
                 var exact = await embeddings
                     .Select(e => new RankRow
                     {

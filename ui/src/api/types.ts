@@ -2715,6 +2715,8 @@ export interface CoveConfig {
   port: number;
   /** Memory the managed database keeps for caching, in MB; applied on restart. */
   databaseCacheMb?: number;
+  visualSearchMemoryMb?: number;
+  visualSearchMemoryLimitMb?: number;
   maxParallelTasks: number;
   maxSimultaneousJobs: number;
   maxConcurrentDownloads: number;

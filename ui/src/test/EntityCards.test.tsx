@@ -119,6 +119,18 @@ afterEach(() => {
 });
 
 describe("VideoCard navigation", () => {
+  it("displays the filename and hover controls for an untitled list result with tag IDs", () => {
+    const video = {
+      ...baseVideo, title: null, tagIds: [42],
+      performers: [{ id: 9, name: "Test performer", imagePath: null }],
+    };
+    render(<VideoCard video={video as any} onClick={vi.fn()} />);
+    expect(screen.getByText("alpha.mp4")).toBeInTheDocument();
+    expect(screen.getByTitle("Tags")).toBeInTheDocument();
+    expect(screen.getByTitle("Performers")).toBeInTheDocument();
+    expect(screen.queryByText("Untitled")).not.toBeInTheDocument();
+  });
+
   it("shows the video placeholder when the cover image fails to load", () => {
     const { container } = render(<VideoCard video={baseVideo as any} onClick={vi.fn()} />);
 

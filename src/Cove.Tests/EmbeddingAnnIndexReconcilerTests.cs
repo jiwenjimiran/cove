@@ -330,7 +330,7 @@ public sealed class EmbeddingAnnIndexReconcilerTests
         var restarted = new ExactVideoSearch(database.DataSource, NullLogger<ExactVideoSearch>.Instance, 32);
         await restarted.RefreshAsync(ct);
         Assert.Equal(2, restarted.Count);
-        var tiny = new ExactVideoSearch(database.DataSource, NullLogger<ExactVideoSearch>.Instance, 1);
+        using var tiny = new ExactVideoSearch(database.DataSource, NullLogger<ExactVideoSearch>.Instance, 0);
         await tiny.RefreshAsync(ct);
         Assert.Equal(0, tiny.Count);
         Assert.Equal(2, (await Rank(new EmbeddingService(db, [], exactVideoSearch: tiny)))[0].Embedding.HostId);
@@ -364,13 +364,18 @@ public sealed class EmbeddingAnnIndexReconcilerTests
             return row;
         }).ToArray();
         await AddAsync(database, ct, rows);
-        var snapshot = new ExactVideoSearch(database.DataSource, NullLogger<ExactVideoSearch>.Instance, 32);
+        var config = new CoveConfiguration { VisualSearchMemoryMb = 5 };
+        using var snapshot = new ExactVideoSearch(database.DataSource, NullLogger<ExactVideoSearch>.Instance, 32, config);
         await snapshot.RefreshAsync(ct);
+        Assert.Equal(2, snapshot.DiskBlocks);
+        var temp = snapshot.OverflowPath;
+        Assert.NotNull(temp);
         await using var db = database.CreateContext();
         var sql = new EmbeddingService(db, []);
         var ram = new EmbeddingService(db, [], exactVideoSearch: snapshot);
         foreach (var k in new[] { 5, 100, 2000, 3000 })
         {
+            config.VisualSearchMemoryMb = k switch { 5 => 5, 100 => 1, 2000 => 9, _ => 32 };
             var query = new Vector(k == 5 ? tied : Coordinates());
             var options = new EmbeddingSearchOptions
             {
@@ -384,7 +389,55 @@ public sealed class EmbeddingAnnIndexReconcilerTests
             Assert.Equal(expected.Select(r => (r.Embedding.HostId, r.Embedding.SectionIndex, r.Distance)),
                 result.Select(r => (r.Embedding.HostId, r.Embedding.SectionIndex, r.Distance)));
             Assert.Equal(rows.Length, snapshot.Count);
+            Assert.Equal(k switch { 5 => 2, 100 => 3, 2000 => 1, _ => 0 }, snapshot.DiskBlocks);
         }
+        Assert.Null(snapshot.OverflowPath);
+        Assert.False(File.Exists(temp));
+    }
+
+    [Fact]
+    public async Task RamRanks_GrowingPastTheLimitKeepsNewAndReplacedRowsSearchable()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        await using var database = await CovePostgresDatabase.CreateAsync(ct);
+        static Embedding Item(int id, int axis)
+        {
+            var vector = new float[1024];
+            vector[axis] = 1;
+            var item = Asset(EmbeddingModality.Visual, EmbeddingKinds.VisualSemanticKind,
+                EmbeddingKinds.VisualSemanticFamily, id, vector);
+            item.SourceKey = "ext:ai.visual";
+            item.IsSemantic = true;
+            return item;
+        }
+        await AddAsync(database, ct, Enumerable.Range(1, 1024).Select(i => Item(i, 1)).ToArray());
+        var config = new CoveConfiguration { VisualSearchMemoryMb = 5 };
+        using var snapshot = new ExactVideoSearch(database.DataSource, NullLogger<ExactVideoSearch>.Instance, 5, config);
+        await snapshot.RefreshAsync(ct);
+        Assert.Equal(1024, snapshot.Count);
+        Assert.Equal(0, snapshot.DiskBlocks);
+        var query = Item(1025, 0);
+        await AddAsync(database, ct, query);
+        var first = await snapshot.TrySearchAsync(query.Vector, 1, null, ct);
+        Assert.Equal(1025, Assert.Single(first!).Embedding.HostId);
+        Assert.Equal(1, snapshot.DiskBlocks);
+        Assert.Equal(1025, snapshot.Count);
+        await ExecuteAsync(database, """DELETE FROM embeddings WHERE "HostId" = 1025""", ct);
+        await AddAsync(database, ct, Item(2000, 0));
+        var second = await snapshot.TrySearchAsync(query.Vector, 1, null, ct);
+        Assert.Equal(2000, Assert.Single(second!).Embedding.HostId);
+        Assert.Equal(1025, snapshot.Count);
+        var path = snapshot.OverflowPath;
+        Assert.NotNull(path);
+        config.VisualSearchMemoryMb = 0;
+        await snapshot.RefreshAsync(ct);
+        Assert.Null(snapshot.OverflowPath);
+        Assert.False(File.Exists(path));
+        Assert.Null(await snapshot.TrySearchAsync(query.Vector, 1, null, ct));
+        config.VisualSearchMemoryMb = 32;
+        await snapshot.RefreshAsync(ct);
+        Assert.Equal(1025, snapshot.Count);
+        Assert.Equal(0, snapshot.DiskBlocks);
     }
 
     [Fact]

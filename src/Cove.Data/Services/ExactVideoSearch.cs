@@ -11,14 +11,31 @@ namespace Cove.Data.Services;
 /// One RAM snapshot per Cove database. Readers with restricted access always use the
 /// authorized EF query instead. A null return always means "run the exhaustive SQL query".
 /// </summary>
-public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideoSearch> logger, int budgetMiB)
+public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideoSearch> logger, int budgetMiB,
+    CoveConfiguration? configuration = null) : IDisposable
 {
+    private int Budget => configuration?.VisualSearchMemoryMb ?? budgetMiB;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private IVideoVectorStore? _store;
     private Dictionary<int, long> _versions = [];
     private long _tableId;
     private DateTime _retryAfter;
     internal int Count => _store?.Count ?? 0;
+    internal int DiskBlocks => _store?.DiskBlocks ?? 0;
+    internal string? OverflowPath => (_store as VideoVectorMatrix)?.OverflowPath;
+
+    private void ReleaseStore()
+    {
+        _store?.Dispose();
+        _store = null;
+        _versions.Clear();
+    }
+
+    public void Dispose()
+    {
+        ReleaseStore();
+        _gate.Dispose();
+    }
 
     // A revision belongs to the same transaction as the vector change. Comparing per-host
     // revisions avoids missing a transaction that began earlier but committed later. Do not
@@ -64,10 +81,15 @@ public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideo
 
     public async Task RefreshAsync(CancellationToken ct)
     {
-        if (budgetMiB <= 0) return;
         await _gate.WaitAsync(ct);
         try
         {
+            var budget = Budget;
+            if (budget <= 0)
+            {
+                ReleaseStore();
+                return;
+            }
             if (DateTime.UtcNow < _retryAfter) return;
             await using var conn = await source.OpenConnectionAsync(ct);
             if (_store == null)
@@ -78,7 +100,7 @@ public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideo
                 await setup.CommitAsync(ct);
             }
             await using var tx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
-            await SynchronizeAsync(conn, tx, ct);
+            await SynchronizeAsync(conn, tx, budget, ct);
             await tx.CommitAsync(ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -90,13 +112,12 @@ public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideo
 
     private void Invalidate(Exception ex)
     {
-        _store = null;
-        _versions.Clear();
+        ReleaseStore();
         _retryAfter = DateTime.UtcNow.AddSeconds(ex is InvalidOperationException or InvalidDataException ? 300 : 10);
         logger.LogWarning(ex, "Video vector snapshot unavailable. Using exhaustive PostgreSQL search until it recovers");
     }
 
-    private async Task SynchronizeAsync(NpgsqlConnection conn, NpgsqlTransaction tx, CancellationToken ct)
+    private async Task SynchronizeAsync(NpgsqlConnection conn, NpgsqlTransaction tx, int budget, CancellationToken ct)
     {
         // Include the physical table identity and check both triggers, e.g. after a restore.
         const string sql = """
@@ -125,20 +146,38 @@ public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideo
             _versions.Keys.Any(id => !versions.ContainsKey(id));
         var changed = rebuild ? null : versions.Where(pair => pair.Value != _versions.GetValueOrDefault(pair.Key))
             .Select(pair => pair.Key).ToArray();
-        if (changed is { Length: 0 }) return;
+        var previousDiskBlocks = DiskBlocks;
+        if (!rebuild) _store!.SetBudget(budget, ct);
+        if (changed is { Length: 0 })
+        {
+            if (previousDiskBlocks != DiskBlocks)
+                logger.LogInformation("Updated visual search memory budget to {Budget} MiB, {DiskBlocks} blocks on disk", budget, DiskBlocks);
+            return;
+        }
 
         // Publish a complete snapshot only. Cancellation while replacing a host must never
         // leave a half-populated matrix available to the next reader.
-        var store = rebuild ? new VideoVectorMatrix(budgetMiB) : _store!;
+        if (rebuild) ReleaseStore();
+        var store = rebuild ? new VideoVectorMatrix(budget) : _store!;
         _store = null;
-        if (changed != null)
-            foreach (var host in changed) store.Forget(host);
-        await store.LoadAsync(conn, tx, changed, ct);
+        try
+        {
+            if (changed != null)
+                foreach (var host in changed) store.Forget(host);
+            await store.LoadAsync(conn, tx, changed, ct);
+        }
+        catch
+        {
+            store.Dispose();
+            throw;
+        }
         _versions = versions;
         _tableId = tableId;
         _store = store;
         if (rebuild)
-            logger.LogInformation("Exact video search ready with {Count} vectors in RAM (budget {Budget} MiB)", store.Count, budgetMiB);
+            logger.LogInformation("Exact video search ready with {Count} vectors (RAM budget {Budget} MiB, {DiskBlocks} blocks on disk)", store.Count, budget, DiskBlocks);
+        else if (previousDiskBlocks == 0 && DiskBlocks > 0)
+            logger.LogInformation("Visual search reached its RAM limit. Searching additional vectors from temporary disk storage");
         else
             logger.LogDebug("Refreshed {Count} changed videos in RAM", changed!.Length);
     }
@@ -146,14 +185,19 @@ public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideo
     internal async Task<IReadOnlyList<EmbeddingSearchResult>?> TrySearchAsync(
         Vector query, int k, int[]? allowed, CancellationToken ct)
     {
-        if (budgetMiB <= 0) return null;
         await _gate.WaitAsync(ct);
         try
         {
+            var budget = Budget;
+            if (budget <= 0)
+            {
+                ReleaseStore();
+                return null;
+            }
             if (_store == null) return null;
             await using var conn = await source.OpenConnectionAsync(ct);
             await using var tx = await conn.BeginTransactionAsync(IsolationLevel.RepeatableRead, ct);
-            await SynchronizeAsync(conn, tx, ct);
+            await SynchronizeAsync(conn, tx, budget, ct);
             var ids = _store!.Nearest(query, k, allowed, ct);
             if (ids.Length == 0) return [];
             // Use the very same database snapshot and the original pgvector distance. The
@@ -163,7 +207,7 @@ public sealed class ExactVideoSearch(NpgsqlDataSource source, ILogger<ExactVideo
                 FROM public.embeddings WHERE "Id" = ANY($2)
                 ORDER BY distance, "HostId", "SectionIndex" LIMIT $3
                 """;
-            await using var cmd = new NpgsqlCommand(sql, conn, tx) { CommandTimeout = 100 };
+            await using var cmd = new NpgsqlCommand(sql, conn, tx) { CommandTimeout = 0 };
             cmd.Parameters.Add(new NpgsqlParameter<Vector> { TypedValue = query });
             cmd.Parameters.Add(new NpgsqlParameter<int[]> { TypedValue = ids });
             cmd.Parameters.Add(new NpgsqlParameter<int> { TypedValue = k });

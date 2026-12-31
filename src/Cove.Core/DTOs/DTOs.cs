@@ -1686,6 +1686,8 @@ public record CoveConfigDto
     public int Port { get; init; } = 5073;
     /// <summary>Memory the managed database keeps for caching, in MB; applied on restart.</summary>
     public int DatabaseCacheMb { get; init; } = PostgresConfig.DefaultSharedBuffersMb;
+    public int? VisualSearchMemoryMb { get; init; }
+    public int VisualSearchMemoryLimitMb => CoveConfiguration.VisualSearchMemoryLimitMb;
     // Mirrors CoveConfiguration: fresh-install default leaves ~3 logical processors free.
     public int MaxParallelTasks { get; init; } = System.Math.Max(1, System.Environment.ProcessorCount - 3);
     public int MaxSimultaneousJobs { get; init; } = 1;

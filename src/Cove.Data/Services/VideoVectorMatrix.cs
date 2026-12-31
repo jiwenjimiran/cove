@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Npgsql;
@@ -6,9 +7,11 @@ namespace Cove.Data.Services;
 
 // One bounded matrix per database. Only the owner may mutate or search it, under its gate.
 // Store the original float32 coordinates, not query results or a compressed approximation.
-internal interface IVideoVectorStore
+internal interface IVideoVectorStore : IDisposable
 {
     int Count { get; }
+    int DiskBlocks { get; }
+    void SetBudget(int maxMiB, CancellationToken ct);
     void Forget(int host);
     Task LoadAsync(NpgsqlConnection conn, NpgsqlTransaction tx, int[]? hosts, CancellationToken ct);
     int[] Nearest(Pgvector.Vector query, int k, int[]? allowed, CancellationToken ct);
@@ -23,11 +26,13 @@ internal sealed class VideoVectorMatrix(int maxMiB) : IVideoVectorStore
     // normalized dot product. Allow for both norms, both implementations and both
     // sides of the kth-place boundary, then have pgvector order the entire band.
     private const float RoundingGuard = 0.001f;
-    private const long BytesPerBlock = BlockFloats * sizeof(float) + 65536;
-    private long MaxBlocks => (long)maxMiB * 1024 * 1024 / BytesPerBlock;
-    private sealed class Block
+    private const long BlockBytes = BlockFloats * sizeof(float);
+    private static long BlockLimit(int mb) => (long)mb * 1024 * 1024 / (BlockBytes + 65536);
+    private long _maxBlocks = BlockLimit(maxMiB);
+    private sealed class Block(float[]? values)
     {
-        public readonly float[] Values = GC.AllocateUninitializedArray<float>(BlockFloats);
+        public float[]? Values = values;
+        public int DiskSlot = -1;
         public readonly int[] Ids = new int[RowsPerBlock];
         public readonly int[] Hosts = new int[RowsPerBlock];
         public readonly float[] InverseNorm = new float[RowsPerBlock];
@@ -36,8 +41,85 @@ internal sealed class VideoVectorMatrix(int maxMiB) : IVideoVectorStore
     private readonly List<Block> _blocks = [];
     private readonly Dictionary<int, List<int>> _byHost = [];
     private readonly Stack<int> _free = [];
+    private readonly Stack<int> _freeDiskSlots = [];
+    private FileStream? _spill;
+    private int _nextSlot;
     private int _extent;
     public int Count => _extent - _free.Count;
+    public int DiskBlocks => _nextSlot - _freeDiskSlots.Count;
+    internal string? OverflowPath => _spill?.Name;
+
+    private void AssignDiskSlot(Block block)
+    {
+        if (_spill == null)
+        {
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = FileAccess.ReadWrite, Share = FileShare.None,
+                Options = FileOptions.DeleteOnClose | FileOptions.RandomAccess, BufferSize = 1
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            _spill = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()), options);
+        }
+        block.DiskSlot = _freeDiskSlots.TryPop(out var slot) ? slot : _nextSlot++;
+    }
+
+    private void ReadBlock(int index, Span<float> destination)
+    {
+        var rows = Math.Min(RowsPerBlock, _extent - index * RowsPerBlock);
+        var remaining = MemoryMarshal.AsBytes(destination[..(rows * Dim)]);
+        long offset = _blocks[index].DiskSlot * BlockBytes;
+        while (!remaining.IsEmpty)
+        {
+            var n = RandomAccess.Read(_spill!.SafeFileHandle, remaining, offset);
+            if (n == 0) throw new EndOfStreamException("Incomplete video vector block");
+            remaining = remaining[n..];
+            offset += n;
+        }
+    }
+
+    // The owner serializes transfers and queries. Each completed block is valid on
+    // its own, so a canceled transfer can resume on the next pass.
+    public void SetBudget(int maxMiB, CancellationToken ct)
+    {
+        var limit = BlockLimit(maxMiB);
+        if (limit == _maxBlocks) return;
+        _maxBlocks = -1; // Retry any interrupted transfer even if the preference changes back.
+        for (var i = 0; i < _blocks.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var block = _blocks[i];
+            if (i < limit && block.Values == null)
+            {
+                var buffer = GC.AllocateUninitializedArray<float>(BlockFloats);
+                ReadBlock(i, buffer);
+                block.Values = buffer;
+                _freeDiskSlots.Push(block.DiskSlot);
+                block.DiskSlot = -1;
+            }
+            else if (i >= limit && block.Values != null)
+            {
+                AssignDiskSlot(block);
+                var rows = Math.Min(RowsPerBlock, _extent - i * RowsPerBlock);
+                RandomAccess.Write(_spill!.SafeFileHandle, MemoryMarshal.AsBytes(block.Values.AsSpan(0, rows * Dim)),
+                    block.DiskSlot * BlockBytes);
+                block.Values = null;
+            }
+        }
+        _maxBlocks = limit;
+        if (DiskBlocks == 0) CloseSpill();
+    }
+
+    private void CloseSpill()
+    {
+        _spill?.Dispose();
+        _spill = null;
+        _nextSlot = 0;
+        _freeDiskSlots.Clear();
+    }
+
+    public void Dispose() => CloseSpill();
 
     public void Forget(int host)
     {
@@ -57,13 +139,6 @@ internal sealed class VideoVectorMatrix(int maxMiB) : IVideoVectorStore
               AND "Kind" = 'visual.semantic.v1' AND "Dim" = 1024 AND "IsSemantic"
               AND "SourceKey" = 'ext:ai.visual'
             """;
-        if (hosts == null)
-        {
-            // Don't stream gigabytes repeatedly if the library has outgrown its configured budget.
-            await using var count = new NpgsqlCommand("SELECT count(*) " + from, conn, tx) { CommandTimeout = 100 };
-            if ((long)(await count.ExecuteScalarAsync(ct))! > MaxBlocks * RowsPerBlock)
-                throw new InvalidOperationException("Video vectors exceed the configured RAM budget.");
-        }
         const string sql = "SELECT \"Id\", \"HostId\", \"Vector\" " + from;
         await using var cmd = new NpgsqlCommand(hosts == null ? sql : sql + " AND \"HostId\" = ANY($1)", conn, tx)
             { CommandTimeout = 300 };
@@ -84,16 +159,20 @@ internal sealed class VideoVectorMatrix(int maxMiB) : IVideoVectorStore
         var index = _free.TryPop(out var recycled) ? recycled : _extent++;
         if (index / RowsPerBlock == _blocks.Count)
         {
-            if (_blocks.Count >= MaxBlocks)
-                throw new InvalidOperationException("Video vectors exceed the configured RAM budget.");
-            _blocks.Add(new Block());
+            var next = new Block(_blocks.Count < _maxBlocks ? GC.AllocateUninitializedArray<float>(BlockFloats) : null);
+            if (next.Values == null) AssignDiskSlot(next);
+            _blocks.Add(next);
         }
         var block = _blocks[index / RowsPerBlock];
         var row = index % RowsPerBlock;
         block.Ids[row] = id;
         block.Hosts[row] = host;
         block.InverseNorm[row] = 1f / MathF.Sqrt(norm);
-        value.CopyTo(block.Values.AsSpan(row * Dim, Dim));
+        if (block.Values is { } values)
+            value.CopyTo(values.AsSpan(row * Dim, Dim));
+        else
+            RandomAccess.Write(_spill!.SafeFileHandle, MemoryMarshal.AsBytes(value),
+                block.DiskSlot * BlockBytes + row * Dim * sizeof(float));
         if (!_byHost.TryGetValue(host, out var rows)) _byHost.Add(host, rows = []);
         rows.Add(index);
     }
@@ -130,6 +209,21 @@ internal sealed class VideoVectorMatrix(int maxMiB) : IVideoVectorStore
         Parallel.For(0, _blocks.Count, options, i =>
         {
             var block = _blocks[i];
+            if (block.Values != null)
+                Score(block, block.Values);
+            else
+            {
+                var rented = ArrayPool<float>.Shared.Rent(BlockFloats);
+                try
+                {
+                    ReadBlock(i, rented);
+                    Score(block, rented);
+                }
+                finally { ArrayPool<float>.Shared.Return(rented); }
+            }
+        });
+        void Score(Block block, float[] values)
+        {
             for (int row = 0; row < RowsPerBlock; row++)
             {
                 if (block.Ids[row] == 0 || (filter != null && !filter.Contains(block.Hosts[row])))
@@ -137,9 +231,9 @@ internal sealed class VideoVectorMatrix(int maxMiB) : IVideoVectorStore
                     block.Scores[row] = float.NegativeInfinity;
                     continue;
                 }
-                block.Scores[row] = Dot(block.Values.AsSpan(row * Dim, Dim), q) * block.InverseNorm[row] * inverse;
+                block.Scores[row] = Dot(values.AsSpan(row * Dim, Dim), q) * block.InverseNorm[row] * inverse;
             }
-        });
+        }
         // Keep ties and near-ties as well. PostgreSQL applies its own cosine arithmetic to
         // the finalists so rounding in the SIMD reduction cannot decide borderline matches.
         var heap = new PriorityQueue<int, float>();
