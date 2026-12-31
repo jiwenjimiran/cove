@@ -8,7 +8,9 @@ using Npgsql;
 namespace Cove.Data.Services;
 
 /// <summary>
-/// Maintains the per-family asset indexes and a compact all-section index for video text search.
+/// Builds the asset-level (<c>SectionIndex = 0</c>) HNSW indexes over <c>embeddings</c> that
+/// <see cref="EmbeddingService"/>'s KNN query is written for: one per core-owned embedding family and
+/// dimension that has asset-level rows.
 /// </summary>
 /// <remarks>
 /// The V1_0 migration only builds these indexes when embeddings already exist at migration time, so a
@@ -124,7 +126,7 @@ internal sealed partial class EmbeddingAnnIndexReconciler
                     desired++;
                     continue;
                 }
-                if (!spec.VideoSections && !await ProbeAssetRowsAsync(connection, spec.Family, spec.Dimensions, cancellationToken))
+                if (!await ProbeAssetRowsAsync(connection, spec.Family, spec.Dimensions, cancellationToken))
                     continue;
                 desired++;
                 if (_retryFailedBuildAt.TryGetValue(spec.Name, out var retryAt) && _timeProvider.GetUtcNow() < retryAt)
@@ -171,8 +173,7 @@ internal sealed partial class EmbeddingAnnIndexReconciler
 
     /// <summary>Whether <paramref name="indexName"/> is an index this class builds or replaces.</summary>
     internal static bool IsManagedOrLegacyName(string indexName)
-        => VideoIndexPattern().IsMatch(indexName)
-           || Families.Any(family => indexName == family.LegacyIndexName)
+        => Families.Any(family => indexName == family.LegacyIndexName)
            || (ManagedNamePattern().Match(indexName) is { Success: true } match
                && Families.Any(family => family.NameStem == match.Groups[1].Value));
 
@@ -183,7 +184,7 @@ internal sealed partial class EmbeddingAnnIndexReconciler
     }
 
     /// <summary>
-    /// The managed indexes for each (family, dimension) that has embeddings. The distinct (Kind, Dim) pairs
+    /// The managed index for each (family, dimension) that has embeddings. The distinct (Kind, Dim) pairs
     /// come from a loose index scan of <c>IX_embeddings_Kind_Dim</c>, which reads one index entry per pair,
     /// so a pass that finds nothing new stays cheap on a table of any size.
     /// </summary>
@@ -230,13 +231,6 @@ internal sealed partial class EmbeddingAnnIndexReconciler
             {
                 var spec = BuildIndexSpec(family, pair.Dim);
                 specs.TryAdd(spec.Name, spec);
-                if (family.KindFamily == EmbeddingKinds.VisualSemanticFamily &&
-                    family.Modality == EmbeddingModality.Visual)
-                {
-                    var name = VideoIndexName(pair.Dim);
-                    if (!specs.ContainsKey(name) && await HasVideoSectionsAsync(connection, pair.Dim, cancellationToken))
-                        specs.Add(name, new EmbeddingAnnIndexSpec(family, pair.Dim, name, VideoSections: true));
-                }
             }
         }
         return specs.Values.OrderBy(spec => spec.Name, StringComparer.Ordinal).ToList();
@@ -306,24 +300,6 @@ internal sealed partial class EmbeddingAnnIndexReconciler
         return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
-    internal static string VideoIndexName(int dimensions)
-        => $"ix_embeddings_video_semantic_all_half_hnsw_d{dimensions}";
-
-    private static async Task<bool> HasVideoSectionsAsync(
-        NpgsqlConnection connection, int dimensions, CancellationToken cancellationToken)
-    {
-        // A second index is worthwhile only once the library contains video sections.
-        await using var command = CreateCommand(connection, """
-            SELECT EXISTS (
-                SELECT 1 FROM public.embeddings
-                WHERE "Modality" = 1 AND "KindFamily" = 'semantic.v1' AND "HostType" = 1
-                  AND "Dim" = @dim AND "SectionIndex" > 0
-            ) AND to_regtype('halfvec') IS NOT NULL;
-            """);
-        command.Parameters.AddWithValue("dim", dimensions);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
-    }
-
     private async Task<bool> TryCreateIndexAsync(
         NpgsqlConnection connection,
         EmbeddingAnnIndexSpec spec,
@@ -331,13 +307,7 @@ internal sealed partial class EmbeddingAnnIndexReconciler
     {
         // Only fixed family constants and integers are interpolated, never user input. The predicate has to
         // use literals so the planner can match it against the literals EmbeddingService emits.
-        var sql = spec.VideoSections ? $"""
-            CREATE INDEX CONCURRENTLY {QuoteIdentifier(spec.Name)}
-            ON public.embeddings USING hnsw ((("Vector")::halfvec({spec.Dimensions})) halfvec_cosine_ops)
-            WITH (m = 24, ef_construction = 128)
-            WHERE "Modality" = 1 AND "KindFamily" = 'semantic.v1' AND "HostType" = 1
-              AND "Dim" = {spec.Dimensions};
-            """ : $"""
+        var sql = $"""
             CREATE INDEX CONCURRENTLY {QuoteIdentifier(spec.Name)}
             ON public.embeddings
             USING hnsw ((("Vector")::vector({spec.Dimensions})) vector_cosine_ops)
@@ -357,7 +327,7 @@ internal sealed partial class EmbeddingAnnIndexReconciler
             {
                 if (_buildWithoutParallelWorkers)
                     await ExecuteAsync(connection, "SET max_parallel_maintenance_workers = 0;", cancellationToken);
-                await BuildWithProgressAsync(connection, spec.Name, sql, cancellationToken);
+                await ExecuteAsync(connection, sql, cancellationToken);
             }
             catch (PostgresException exception) when (!_buildWithoutParallelWorkers && IsSharedMemoryExhausted(exception))
             {
@@ -370,7 +340,7 @@ internal sealed partial class EmbeddingAnnIndexReconciler
                 _buildWithoutParallelWorkers = true;
                 await DropIfInvalidAsync(connection, spec.Name, cancellationToken);
                 await ExecuteAsync(connection, "SET max_parallel_maintenance_workers = 0;", cancellationToken);
-                await BuildWithProgressAsync(connection, spec.Name, sql, cancellationToken);
+                await ExecuteAsync(connection, sql, cancellationToken);
             }
 
             var built = (await ReadIndexesAsync(connection, cancellationToken)).GetValueOrDefault(spec.Name);
@@ -435,40 +405,6 @@ internal sealed partial class EmbeddingAnnIndexReconciler
                       or PostgresErrorCodes.CrashShutdown
                       or PostgresErrorCodes.CannotConnectNow
                   || postgres.SqlState.StartsWith("08", StringComparison.Ordinal));
-
-    private async Task BuildWithProgressAsync(NpgsqlConnection connection, string name, string sql, CancellationToken ct)
-    {
-        var pid = connection.ProcessID;
-        var build = ExecuteAsync(connection, sql, ct);
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1), _timeProvider);
-        while (!build.IsCompleted)
-        {
-            var tick = timer.WaitForNextTickAsync().AsTask();
-            if (await Task.WhenAny(build, tick) == build || !await tick || ct.IsCancellationRequested)
-                break;
-            try
-            {
-                // The build occupies its own connection. Failure to read telemetry must never
-                // cancel it or let another maintenance pass start a second build.
-                await using var observer = CoveNpgsql.CreateDedicatedConnection(_configuration.DatabaseConnectionString);
-                await observer.OpenAsync(ct);
-                await using var command = new NpgsqlCommand("""
-                    SELECT phase, blocks_done, blocks_total, tuples_done
-                    FROM pg_stat_progress_create_index WHERE pid = @pid
-                    """, observer) { CommandTimeout = 5 };
-                command.Parameters.AddWithValue("pid", pid);
-                await using var reader = await command.ExecuteReaderAsync(ct);
-                if (await reader.ReadAsync(ct))
-                    _logger.LogInformation("Building {IndexName}: {Phase}, {Done}/{Total} blocks, {Tuples} tuples",
-                        name, reader.GetString(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3));
-            }
-            catch (Exception ex)
-            {
-                _logger.LogDebug(ex, "Unable to read index progress for {IndexName}", name);
-            }
-        }
-        await build;
-    }
 
     private static bool IsSharedMemoryExhausted(PostgresException exception)
         => exception.SqlState.StartsWith("53", StringComparison.Ordinal)
@@ -615,9 +551,6 @@ internal sealed partial class EmbeddingAnnIndexReconciler
     [GeneratedRegex(@"^ix_embeddings_([a-z_]+)_asset_hnsw_d[1-9][0-9]{0,3}$", RegexOptions.CultureInvariant)]
     private static partial Regex ManagedNamePattern();
 
-    [GeneratedRegex(@"^ix_embeddings_video_semantic_all_half_hnsw_d[1-9][0-9]{0,3}$", RegexOptions.CultureInvariant)]
-    private static partial Regex VideoIndexPattern();
-
     private sealed record ExistingIndex(string Name, bool IsValid, bool IsReady, string Definition, bool IsBeingBuilt)
     {
         public bool IsUsable => IsValid && IsReady;
@@ -630,7 +563,7 @@ internal sealed record EmbeddingAnnFamily(EmbeddingModality Modality, string Kin
     public string LegacyIndexName => $"ix_embeddings_{NameStem}_asset_hnsw";
 }
 
-internal sealed record EmbeddingAnnIndexSpec(EmbeddingAnnFamily Family, int Dimensions, string Name, bool VideoSections = false);
+internal sealed record EmbeddingAnnIndexSpec(EmbeddingAnnFamily Family, int Dimensions, string Name);
 
 internal sealed record EmbeddingAnnIndexReconcileResult(
     bool Skipped,

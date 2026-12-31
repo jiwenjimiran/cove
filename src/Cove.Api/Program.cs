@@ -462,6 +462,18 @@ try
     // Asset-level HNSW indexes over embeddings, built once a library has rows for them (the V1_0
     // migration only creates them when embeddings already exist at migration time).
     builder.Services.AddSingleton<EmbeddingAnnIndexReconciler>();
+    if (!isTestHarness)
+    {
+        // Allocate blocks only as needed. Keep space for PostgreSQL, media processing and the OS.
+        var defaultBudget = (int)Math.Min(8192L, GC.GetGCMemoryInfo().TotalAvailableMemoryBytes / (4L * 1024 * 1024));
+        var budget = coveConfig.GetValue<int?>("VisualSearchMemoryMb") ?? defaultBudget;
+        if (budget > 0)
+        {
+            builder.Services.AddSingleton(sp => new ExactVideoSearch(
+                sp.GetRequiredService<Npgsql.NpgsqlDataSource>(), sp.GetRequiredService<ILogger<ExactVideoSearch>>(), budget));
+            builder.Services.AddHostedService<VideoSearchWarmupService>();
+        }
+    }
     if (!isIntegrationStartupTest)
         builder.Services.AddHostedService<EmbeddingAnnIndexMaintenanceService>();
     builder.Services.AddScoped<CustomFieldService>();

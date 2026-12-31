@@ -10,7 +10,8 @@ namespace Cove.Data.Services;
 public sealed class EmbeddingService(
     CoveContext db,
     IEnumerable<ITextEncoder> encoders,
-    IExtensionServiceExchange? serviceExchange = null) : IEmbeddingService, ITextEncoderRegistry
+    IExtensionServiceExchange? serviceExchange = null,
+    ExactVideoSearch? exactVideoSearch = null) : IEmbeddingService, ITextEncoderRegistry
 {
     // Text encoders arrive from two places: host registrations resolved through DI (the `encoders`
     // enumerable) and extension-published encoders surfaced through the cross-extension service
@@ -66,29 +67,36 @@ public sealed class EmbeddingService(
         var unrestricted = db.CanUseUnfilteredEmbeddingAnn(options.HostType);
         if (postgres && options.RankOnly)
         {
-            if (unrestricted && options.HostType == EmbeddingHostType.Video
-                && options.KindFamily == EmbeddingKinds.VisualSemanticFamily
-                && options.Modality == EmbeddingModality.Visual && options.SectionIndex == null
-                && options.HostId == null && options.ExcludeHostId == null
-                && dimensions is > 0 and <= EmbeddingAnnIndexReconciler.MaxIndexedDimensions
+            if (unrestricted && exactVideoSearch != null && dimensions == 1024
+                && options.HostType == EmbeddingHostType.Video && options.Modality == EmbeddingModality.Visual
+                && options.Kind == EmbeddingKinds.VisualSemanticKind && options.KindFamily == EmbeddingKinds.VisualSemanticFamily
+                && options.SourceKey == "ext:ai.visual" && options.IsSemantic == true
+                && options.SectionIndex == null && options.HostId == null && options.ExcludeHostId == null
+                && db.Database.CurrentTransaction == null && System.Transactions.Transaction.Current == null
                 && (options.AllowedHostIds == null || options.AllowedHostIds.Length > 128))
             {
-                var ranks = await TryVideoRanksAsync(query, k, dimensions, options, cancellationToken);
+                var ranks = await exactVideoSearch.TrySearchAsync(query, k, options.AllowedHostIds, cancellationToken);
                 if (ranks != null)
                     return ranks;
             }
 
             // Keep all EF authorization predicates for restricted readers. Small host sets can
             // use the host B-tree directly. Never load the entire vector collection into .NET.
-            var exact = await embeddings
-                .Select(e => new RankRow
-                {
-                    HostType = e.HostType, HostId = e.HostId, SectionIndex = e.SectionIndex,
-                    Distance = e.Vector.CosineDistance(query)
-                })
-                .OrderBy(e => e.Distance).ThenBy(e => e.HostId).ThenBy(e => e.SectionIndex)
-                .Take(k).ToListAsync(cancellationToken);
-            return ToRanks(exact);
+            var timeout = db.Database.GetCommandTimeout();
+            try
+            {
+                if (timeout != 0 && (timeout ?? 30) < 100) db.Database.SetCommandTimeout(100);
+                var exact = await embeddings
+                    .Select(e => new RankRow
+                    {
+                        HostType = e.HostType, HostId = e.HostId, SectionIndex = e.SectionIndex,
+                        Distance = e.Vector.CosineDistance(query)
+                    })
+                    .OrderBy(e => e.Distance).ThenBy(e => e.HostId).ThenBy(e => e.SectionIndex)
+                    .Take(k).ToListAsync(cancellationToken);
+                return ToRanks(exact);
+            }
+            finally { db.Database.SetCommandTimeout(timeout); }
         }
 
         if (postgres && unrestricted)
@@ -134,66 +142,6 @@ public sealed class EmbeddingService(
         {
             HostType = row.HostType, HostId = row.HostId, SectionIndex = row.SectionIndex
         }, SanitizeDistance((float)row.Distance))).ToList();
-
-    private async Task<IReadOnlyList<EmbeddingSearchResult>?> TryVideoRanksAsync(
-        Vector query, int k, int dim, EmbeddingSearchOptions options, CancellationToken ct)
-    {
-        var indexName = "public." + EmbeddingAnnIndexReconciler.VideoIndexName(dim);
-        var ready = await db.Database.SqlQuery<bool>(
-            $"SELECT EXISTS(SELECT 1 FROM pg_index WHERE indexrelid = to_regclass({indexName}) AND indisvalid AND indisready) AS \"Value\"")
-            .SingleAsync(ct);
-        if (!ready)
-            return null;
-
-        // The predicate constants must match the partial index. All caller-supplied filters
-        // are parameters. Only a bounded shortlist needs to read the full-precision vectors.
-        var args = new List<object> { query };
-        var predicates = new List<string>();
-        void Filter(string column, object value)
-        {
-            predicates.Add($"\"{column}\" = {{{args.Count}}}");
-            args.Add(value);
-        }
-        if (!string.IsNullOrWhiteSpace(options.Kind)) Filter("Kind", options.Kind);
-        if (!string.IsNullOrWhiteSpace(options.SourceKey)) Filter("SourceKey", options.SourceKey);
-        if (options.IsSemantic.HasValue) Filter("IsSemantic", options.IsSemantic.Value);
-        if (options.AllowedHostIds is { } allowed)
-        {
-            predicates.Add($"\"HostId\" = ANY({{{args.Count}}})");
-            args.Add(allowed);
-        }
-        var extra = predicates.Count == 0 ? "" : "AND " + string.Join(" AND ", predicates);
-        // Iterative scans can discover closer sections *after* the first ef_search window.
-        // Rerank a bounded surplus before truncating, without sending those extra rows to the caller.
-        var candidateLimit = (long)k + Math.Min(1250L, k + (long)k / 4);
-        var sql = $$"""
-            WITH candidates AS MATERIALIZED (
-                SELECT "HostType", "HostId", "SectionIndex", "Vector"
-                FROM public.embeddings
-                WHERE "Modality" = 1 AND "KindFamily" = 'semantic.v1'
-                  AND "HostType" = 1 AND "Dim" = {{dim}} {{extra}}
-                ORDER BY "Vector"::halfvec({{dim}}) <=> {0}::halfvec({{dim}})
-                LIMIT {{candidateLimit}}
-            )
-            SELECT "HostType", "HostId", "SectionIndex", "Vector" <=> {0} AS "Distance"
-            FROM candidates ORDER BY "Distance", "HostId", "SectionIndex"
-            LIMIT {{k}}
-            """;
-        return await db.Database.CreateExecutionStrategy().ExecuteAsync(async () =>
-        {
-            await using var transaction = await db.Database.BeginTransactionAsync(ct);
-            var depth = Math.Clamp(k, 100, 1000).ToString(System.Globalization.CultureInfo.InvariantCulture);
-            await db.Database.ExecuteSqlInterpolatedAsync(
-                $"SELECT set_config('hnsw.ef_search', {depth}, true)", ct);
-            // Relaxed scans can continue beyond ef_search and through filters. The outer query
-            // orders the survivors by the original vectors, including deterministic tie breaks.
-            await db.Database.ExecuteSqlRawAsync(
-                "SET LOCAL hnsw.iterative_scan = relaxed_order; SET LOCAL hnsw.scan_mem_multiplier = 4; SET LOCAL hnsw.max_scan_tuples = 60000", ct);
-            var rows = await db.Database.SqlQueryRaw<RankRow>(sql, args.ToArray()).ToListAsync(ct);
-            await transaction.CommitAsync(ct);
-            return ToRanks(rows);
-        });
-    }
 
     // KNN via raw SQL with an explicit vector(N) cast on both column and parameter, so the planner can
     // use a matching partial HNSW index (the Vector column is untyped, so EF's "Vector" <=> q can't).
